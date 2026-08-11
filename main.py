@@ -1,6 +1,5 @@
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-"""RUMO MONITOR — Backend Camada 1
+"""
+RUMO MONITOR — Backend Camada 1
 Proxy com cache para a Open-Meteo API.
 
 - Busca dados climáticos dos 37 trechos a cada 30 minutos
@@ -12,12 +11,23 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 import asyncio
+import os
+from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from typing import Optional
 import logging
 
+load_dotenv()  # lê o arquivo .env se existir (não falha se não existir)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+# ── Configurações via ambiente (com os mesmos padrões de sempre) ──
+# Nenhum segredo aqui ainda — isso só deixa pronta a estrutura pra quando
+# precisar (ex: chave de API, string de conexão de banco, JWT_SECRET do login).
+CACHE_TTL_MINUTOS = int(os.getenv("CACHE_TTL_MINUTOS", "30"))
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*")
+_origins = ["*"] if ALLOWED_ORIGINS.strip() == "*" else [o.strip() for o in ALLOWED_ORIGINS.split(",")]
 
 app = FastAPI(
     title="RUMO MONITOR API",
@@ -25,16 +35,10 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# ── SERVE O FRONTEND ──
-app.mount("/static", StaticFiles(directory="."), name="static")
-
-@app.get("/monitor", include_in_schema=False)
-def frontend():
-    return FileResponse("rumo-monitor.html")
 # ── CORS — permite que o frontend (qualquer origem por enquanto) consuma a API
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],       # Em produção: trocar pelo domínio do seu site
+    allow_origins=_origins,     # controlado por ALLOWED_ORIGINS no .env — "*" por padrão
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -164,7 +168,23 @@ class Cache:
         self.usando_fallback = fallback
         logger.info(f"Cache atualizado — {len(dados)} trechos — fallback={fallback}")
 
-cache = Cache(ttl_minutos=30)
+cache = Cache(ttl_minutos=CACHE_TTL_MINUTOS)
+cache_lock = asyncio.Lock()  # evita "thundering herd": várias requisições
+                              # simultâneas disparando atualizar_cache() ao mesmo tempo
+
+async def garantir_cache_valido():
+    """
+    Garante que o cache está válido antes de servir uma resposta.
+    Usa lock + double-check: se 20 requisições chegarem juntas com o
+    cache expirado, só a PRIMEIRA de fato busca na Open-Meteo — as
+    demais esperam a lock liberar e reaproveitam o cache já atualizado.
+    """
+    if cache.esta_valido():
+        return
+    async with cache_lock:
+        if cache.esta_valido():  # outra requisição já atualizou enquanto esperávamos a lock
+            return
+        await atualizar_cache()
 
 # ═══════════════════════════════════════════════════════════════
 # BUSCA NA OPEN-METEO
@@ -196,11 +216,18 @@ async def buscar_trecho(client: httpx.AsyncClient, trecho: dict, idx: int) -> di
 
 
 async def atualizar_cache():
-    """Busca todos os 37 trechos em paralelo e atualiza o cache."""
+    """Busca todos os 37 trechos em lotes e atualiza o cache."""
     logger.info("Iniciando atualização de dados climáticos...")
     async with httpx.AsyncClient() as client:
-        tasks = [buscar_trecho(client, t, i) for i, t in enumerate(TRECHOS)]
-        resultados = await asyncio.gather(*tasks)
+        resultados = []
+        LOTE = 6
+        for i in range(0, len(TRECHOS), LOTE):
+            lote = TRECHOS[i:i+LOTE]
+            lote_tasks = [buscar_trecho(client, t, i+j) for j, t in enumerate(lote)]
+            lote_res = await asyncio.gather(*lote_tasks)
+            resultados.extend(lote_res)
+            if i + LOTE < len(TRECHOS):
+                await asyncio.sleep(1)
 
     dados = []
     for i, (trecho, clima) in enumerate(zip(TRECHOS, resultados)):
@@ -221,7 +248,7 @@ async def atualizar_cache():
 
     ao_vivo_count = sum(1 for d in dados if d["ao_vivo"])
     cache.salvar(dados, fallback=(ao_vivo_count == 0))
-    logger.info(f"Cache pronto — {ao_vivo_count}/37 trechos ao vivo")
+    logger.info(f"Cache pronto — {ao_vivo_count}/{len(TRECHOS)} trechos ao vivo")
     return dados
 
 # ═══════════════════════════════════════════════════════════════
@@ -270,7 +297,7 @@ async def get_trechos(risco: Optional[str] = None):
     """
     if not cache.esta_valido():
         logger.info("Cache expirado — atualizando...")
-        await atualizar_cache()
+    await garantir_cache_valido()
 
     dados = cache.dados
 
@@ -299,10 +326,7 @@ async def get_trechos_por_linha(linha: str):
     - Tronco Paulista
     - Tronco Norte
     """
-    if not cache.esta_valido():
-        await atualizar_cache()
-
-    dados = [d for d in cache.dados if d["linha"].lower() == linha.lower()]
+    await garantir_cache_valido()
     if not dados:
         raise HTTPException(status_code=404, detail=f"Linha '{linha}' não encontrada.")
 
@@ -318,8 +342,7 @@ async def get_resumo():
     Retorna um resumo da malha: contagens por nível de risco e score médio.
     Útil para o gauge de risco geral do dashboard.
     """
-    if not cache.esta_valido():
-        await atualizar_cache()
+    await garantir_cache_valido()
 
     dados = cache.dados
     contagens = {"critico": 0, "alto": 0, "medio": 0, "baixo": 0}
@@ -350,8 +373,7 @@ async def get_alertas():
     Retorna apenas os trechos com risco CRÍTICO ou ALTO.
     Ideal para notificações e painel de alertas.
     """
-    if not cache.esta_valido():
-        await atualizar_cache()
+    await garantir_cache_valido()
 
     alertas = [d for d in cache.dados if d["risco"] in ("critico", "alto")]
     return {
@@ -366,7 +388,8 @@ async def forcar_refresh():
     Força uma atualização imediata do cache, ignorando o TTL de 30 min.
     Equivalente ao botão 'Atualizar dados' do frontend.
     """
-    dados = await atualizar_cache()
+    async with cache_lock:
+        dados = await atualizar_cache()
     return {
         "mensagem":      "Cache atualizado com sucesso",
         "atualizado_em": cache.atualizado_em.isoformat(),

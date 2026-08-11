@@ -1,0 +1,15 @@
+# Segredos / ambiente local — NUNCA versionar
+.env
+
+# Ambiente virtual Python
+venv/
+.venv/
+env/
+
+# Cache do Python
+__pycache__/
+*.pyc
+
+# Editor / SO
+.vscode/
+.DS_Store
